@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!--
+	  Entitlements for the Developer ID (website DMG) build. tool/build_macos_direct.sh
+	  replaces __TEAM_ID__ with the Apple team ID and signs with the result.
+
+	  This build is deliberately NOT sandboxed: the in-app updater has to replace
+	  the app in Applications, which the sandbox forbids. The hardened runtime and
+	  notarization still apply. Microphone access needs its entitlement under the
+	  hardened runtime. The App Store build keeps the sandbox (Release.entitlements).
+	-->
+	<key>com.apple.application-identifier</key>
+	<string>__TEAM_ID__.com.thinkswift.softphoneapp</string>
+	<key>com.apple.developer.team-identifier</key>
+	<string>__TEAM_ID__</string>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>__TEAM_ID__.com.thinkswift.softphoneapp</string>
+	</array>
+</dict>
+</plist>

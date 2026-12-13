@@ -15,6 +15,29 @@ constexpr wchar_t kSingleInstanceMutexName[] =
 constexpr wchar_t kActivateExistingMessageName[] =
     L"ThinkSwift.VoipCloud.ActivateExisting.v1";
 
+// Same command the tray menu's Quit item uses (see flutter_window.cpp).
+constexpr UINT kQuitCommand = 41002;
+
+// Asks a running VoipCloud to quit properly (its phone line is released) and
+// waits for it to exit. Used by the installer before it installs, upgrades or
+// removes the app, so the files are never left in use. Succeeds when nothing
+// is running.
+bool QuitExistingInstance() {
+  HWND existing = FindWindow(kFlutterWindowClassName, L"VoipCloud");
+  if (existing == nullptr) return true;
+  DWORD process_id = 0;
+  GetWindowThreadProcessId(existing, &process_id);
+  HANDLE process =
+      process_id != 0 ? OpenProcess(SYNCHRONIZE, FALSE, process_id) : nullptr;
+  PostMessage(existing, WM_COMMAND, MAKEWPARAM(kQuitCommand, 0), 0);
+  bool exited = true;
+  if (process != nullptr) {
+    exited = WaitForSingleObject(process, 10000) == WAIT_OBJECT_0;
+    CloseHandle(process);
+  }
+  return exited;
+}
+
 bool ActivateExistingInstance(bool offer_taskbar_pin) {
   const UINT activation_message =
       RegisterWindowMessage(kActivateExistingMessageName);
@@ -57,6 +80,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   const bool start_hidden =
       std::find(command_line_arguments.begin(), command_line_arguments.end(),
                 "--background") != command_line_arguments.end();
+  // "--quit": close a running copy and exit; never starts the app itself.
+  if (std::find(command_line_arguments.begin(), command_line_arguments.end(),
+                "--quit") != command_line_arguments.end()) {
+    return QuitExistingInstance() ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
 
   if (!UseExecutableWorkingDirectory()) {
     OutputDebugStringW(L"VoipCloud: unable to establish startup directory.\n");

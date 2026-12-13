@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../core/updates/desktop_update.dart';
+import '../features/settings/presentation/auto_update_providers.dart';
+import '../shared/widgets/update_installing_banner.dart';
 import '../features/settings/presentation/settings_controller.dart';
 import '../shared/platform/windows_taskbar_pin_offer.dart';
 import 'router/app_router.dart';
@@ -39,6 +41,8 @@ class _SoftphoneAppState extends ConsumerState<SoftphoneApp> {
     // Keep a single application-wide desktop update check alive from startup.
     // Its result drives the Settings badge and the About panel.
     ref.watch(desktopUpdateProvider);
+    // Nightly download of an available update (Windows only).
+    ref.watch(autoUpdateSchedulerProvider);
     final router = ref.watch(appRouterProvider);
     final settings = ref.watch(settingsControllerProvider);
     if (!identical(_routerIdentity, router)) {
@@ -56,17 +60,19 @@ class _SoftphoneAppState extends ConsumerState<SoftphoneApp> {
       darkTheme: AppTheme.darkTheme(),
       themeMode: settings.materialThemeMode,
       builder: (context, child) {
-        return WindowsTaskbarPinOffer(
-          commandLineArguments: widget.commandLineArguments,
-          child: SipLifecycleListener(
-            child: ExternalCommunicationIntentListener(
-              router: router,
-              child: ShareIntentListener(
+        return UpdateInstallingBanner(
+          child: WindowsTaskbarPinOffer(
+            commandLineArguments: widget.commandLineArguments,
+            child: SipLifecycleListener(
+              child: ExternalCommunicationIntentListener(
                 router: router,
-                child: CallNoticeListener(
-                  child: CallRouteListener(
-                    router: router,
-                    child: child ?? const SizedBox.shrink(),
+                child: ShareIntentListener(
+                  router: router,
+                  child: CallNoticeListener(
+                    child: CallRouteListener(
+                      router: router,
+                      child: child ?? const SizedBox.shrink(),
+                    ),
                   ),
                 ),
               ),

@@ -8,8 +8,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/app_version_provider.dart';
 import '../../../core/config/app_config.dart';
+import '../../../core/updates/auto_update.dart';
 import '../../../core/updates/desktop_update.dart';
-import '../../../core/updates/windows_update_installer.dart';
 import '../../../app/router/route_names.dart';
 import '../../../app/theme/app_theme.dart';
 import '../../../shared/icons/app_icons.dart';
@@ -27,6 +27,7 @@ import '../../sip/domain/sip_registration_state.dart';
 import '../../sip/presentation/calling_status_text.dart';
 import 'calling_network_section.dart';
 import 'liblinphone_attribution.dart';
+import '../application/manual_update_controller.dart';
 import 'settings_controller.dart';
 import 'windows_always_on_top_tile.dart';
 
@@ -501,8 +502,7 @@ class _AboutSection extends ConsumerStatefulWidget {
 }
 
 class _AboutSectionState extends ConsumerState<_AboutSection> {
-  bool _installingUpdate = false;
-  double? _updateProgress;
+  bool _checkingLatest = false;
 
   Future<void> _checkForUpdates() async {
     await ref.read(desktopUpdateProvider.notifier).check();
@@ -519,7 +519,9 @@ class _AboutSectionState extends ConsumerState<_AboutSection> {
   }
 
   Future<void> _startUpdate(DesktopRelease release) async {
-    if (!Platform.isWindows) {
+    // Reassigned below once the newest release is fetched.
+    final macDirect = Platform.isMacOS && kDirectDistribution;
+    if (!Platform.isWindows && !macDirect) {
       final launched = await ref.read(desktopUpdateLauncherProvider)(
         release.downloadUri,
       );
@@ -530,7 +532,7 @@ class _AboutSectionState extends ConsumerState<_AboutSection> {
       }
       return;
     }
-    if (_installingUpdate) return;
+    if (ref.read(manualUpdateProvider).busy || _checkingLatest) return;
     if (await ref.read(sipServiceProvider).hasActiveCall()) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -539,7 +541,28 @@ class _AboutSectionState extends ConsumerState<_AboutSection> {
       }
       return;
     }
-    if (!mounted) return;
+    // A newer build may have been published since the last check: always
+    // install what the server offers now, not the version shown on screen.
+    setState(() => _checkingLatest = true);
+    DesktopRelease? latest;
+    try {
+      latest =
+          (await ref.read(desktopUpdateProvider.notifier).latest()).release;
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'Unable to check for updates. Check your connection and try again.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _checkingLatest = false);
+    }
+    if (latest == null || !mounted) return;
+    release = latest;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -547,7 +570,7 @@ class _AboutSectionState extends ConsumerState<_AboutSection> {
         content: Text(
           'Version ${release.version} (build ${release.build}) will be '
           'downloaded and verified. VoipCloud will close during installation, '
-          'then reopen. Windows may ask for administrator permission.',
+          'then reopen.${macDirect ? '' : ' Windows may ask for administrator permission.'}',
         ),
         actions: [
           TextButton(
@@ -561,44 +584,23 @@ class _AboutSectionState extends ConsumerState<_AboutSection> {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
-    setState(() {
-      _installingUpdate = true;
-      _updateProgress = 0;
-    });
-    try {
-      await WindowsUpdateInstaller().install(
-        release,
-        onProgress: (progress) {
-          if (mounted) setState(() => _updateProgress = progress);
-        },
-        canInstall: () async =>
-            !await ref.read(sipServiceProvider).hasActiveCall(),
-      );
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: const Text(
-              "Couldn't install the update. Please try again.",
-            ),
-          ),
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _installingUpdate = false;
-          _updateProgress = null;
-        });
-      }
-    }
+    if (confirmed != true) return;
+    // Runs outside this page, so the user can leave Settings while it downloads.
+    unawaited(ref.read(manualUpdateProvider.notifier).install(release));
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final update = ref.watch(desktopUpdateProvider);
+    final manual = ref.watch(manualUpdateProvider);
+    ref.listen(manualUpdateProvider.select((s) => s.error), (_, error) {
+      if (error != null) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text(error)));
+      }
+    });
     final versionLabel = ref
         .watch(appVersionLabelProvider)
         .maybeWhen(data: (label) => label, orElse: () => 'Version');
@@ -632,15 +634,28 @@ class _AboutSectionState extends ConsumerState<_AboutSection> {
           ],
         ),
         const Divider(height: 28),
-        if (Platform.isWindows) ...[
+        if (Platform.isWindows ||
+            (Platform.isMacOS && kDirectDistribution)) ...[
           _DesktopUpdateTile(
             checking: update.isLoading,
             failed: update.hasError,
             result: update.value,
             onCheck: _checkForUpdates,
             onAction: _startUpdate,
-            installing: _installingUpdate,
-            progress: _updateProgress,
+            installing: manual.busy || _checkingLatest,
+            progress: manual.busy ? manual.progress : null,
+          ),
+          const Divider(height: 28),
+          AppInfoTile(
+            icon: AppIcons.importFile,
+            title: 'Update automatically',
+            subtitle: 'Download new versions around 11 pm',
+            trailing: Switch(
+              value: ref.watch(autoUpdateEnabledProvider).value ?? true,
+              onChanged: (value) => unawaited(
+                ref.read(autoUpdateEnabledProvider.notifier).set(value),
+              ),
+            ),
           ),
           const Divider(height: 28),
         ],
@@ -712,9 +727,20 @@ class _DesktopUpdateTile extends StatelessWidget {
               child: CircularProgressIndicator(strokeWidth: 2),
             )
           : available
-          ? FilledButton(
-              onPressed: () => onAction(release!),
-              child: const Text('Update'),
+          ? Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                IconButton(
+                  tooltip: 'Check again',
+                  icon: const Icon(Icons.refresh),
+                  onPressed: onCheck,
+                ),
+                const SizedBox(width: 4),
+                FilledButton(
+                  onPressed: () => onAction(release!),
+                  child: const Text('Update'),
+                ),
+              ],
             )
           : TextButton(onPressed: onCheck, child: const Text('Check')),
       onTap: checking || installing || available ? null : onCheck,

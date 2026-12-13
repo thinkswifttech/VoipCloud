@@ -37,10 +37,21 @@ void main() {
     expect(result.status, DesktopUpdateStatus.upToDate);
   });
 
+  test('a Mac with no published Mac release is simply up to date', () async {
+    final service = DesktopUpdateService(
+      manifestUri: manifestUri,
+      dio: _manifestDio(_manifest(build: 24)),
+      packageInfoLoader: () async => _packageInfo(build: 23),
+      platform: DesktopUpdatePlatform.macosArm64,
+    );
+
+    expect((await service.check()).status, DesktopUpdateStatus.upToDate);
+  });
+
   test('rejects a download on another host', () async {
     final manifest = _manifest(build: 24);
     final release =
-        (manifest['releases'] as Map<String, dynamic>)['windows-x64']
+        (manifest['releases'] as Map<String, dynamic>)['windows-x64-user']
             as Map<String, dynamic>;
     release['url'] = 'https://attacker.example/VoipCloud.msi';
     final service = DesktopUpdateService(
@@ -56,7 +67,7 @@ void main() {
   test('rejects a malformed checksum', () async {
     final manifest = _manifest(build: 24);
     final release =
-        (manifest['releases'] as Map<String, dynamic>)['windows-x64']
+        (manifest['releases'] as Map<String, dynamic>)['windows-x64-user']
             as Map<String, dynamic>;
     release['sha256'] = 'not-a-checksum';
     final service = DesktopUpdateService(
@@ -123,7 +134,7 @@ Map<String, dynamic> _manifest({required int build}) {
     'schema_version': 1,
     'channel': 'stable',
     'releases': {
-      'windows-x64': {
+      'windows-x64-user': {
         'version': '1.0.1',
         'build': build,
         'url':

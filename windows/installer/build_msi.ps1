@@ -35,7 +35,7 @@ if (-not $versionMatch.Success) {
 }
 $releaseVersion = $versionMatch.Groups['version'].Value
 $releaseBuild = $versionMatch.Groups['build'].Value
-$releaseFileName = "VoipCloud-$releaseVersion+$releaseBuild-windows-x64.msi"
+$releaseFileName = "VoipCloud-$releaseVersion+$releaseBuild-windows-x64-user.msi"
 $productionValues = Get-Content -LiteralPath $productionConfig -Raw |
   ConvertFrom-Json -AsHashtable
 if ($productionValues["APP_ENV"] -ne "production") {
@@ -328,6 +328,16 @@ try {
   }
   $view.GetType().InvokeMember("Close", "InvokeMethod", $null, $view, $null) |
     Out-Null
+  # Release the package: Windows Installer keeps it open (and unsignable)
+  # until these COM objects are freed.
+  foreach ($com in @($record, $view, $database, $installer)) {
+    if ($null -ne $com) {
+      [void][Runtime.InteropServices.Marshal]::ReleaseComObject($com)
+    }
+  }
+  $record = $view = $database = $installer = $null
+  [GC]::Collect()
+  [GC]::WaitForPendingFinalizers()
   $absent = $requiredFiles | Where-Object { $packaged -notcontains $_.ToLowerInvariant() }
   if ($absent) {
     throw "The MSI is missing required files: $($absent -join ', '). Check windows/third_party/linphone and the Visual C++ runtime, then rebuild."
@@ -338,9 +348,14 @@ try {
     if ([string]::IsNullOrWhiteSpace($signTool)) {
       throw "signtool is required when a signing thumbprint is supplied."
     }
-    & $signTool sign /sha1 $CertificateThumbprint /fd SHA256 `
-      /tr $TimestampUrl /td SHA256 $msi.FullName
-    if ($LASTEXITCODE -ne 0) { throw "MSI Authenticode signing failed." }
+    # A virus scanner or sync client can hold the new file for a few seconds.
+    for ($attempt = 1; $attempt -le 6; $attempt++) {
+      & $signTool sign /sha1 $CertificateThumbprint /fd SHA256 `
+        /tr $TimestampUrl /td SHA256 $msi.FullName
+      if ($LASTEXITCODE -eq 0) { break }
+      if ($attempt -eq 6) { throw "MSI Authenticode signing failed." }
+      Start-Sleep -Seconds 10
+    }
     & $signTool verify /pa /v $msi.FullName
     if ($LASTEXITCODE -ne 0) { throw "MSI signature verification failed." }
   } else {

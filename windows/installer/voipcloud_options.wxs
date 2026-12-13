@@ -19,6 +19,25 @@
       Impersonate="yes"
       Return="asyncNoWait" />
 
+    <!--
+      Close a running VoipCloud before the installer installs, upgrades or
+      removes it. The app is a tray application, so without this its files stay
+      in use and an uninstall leaves the folder and the running copy behind.
+      The quit option of VoipCloud.exe asks the running app to quit properly
+      (the phone line is released) and waits up to 10 seconds; it never starts
+      the app. The first install has no app yet, so a failure here is ignored.
+    -->
+    <CustomAction
+      Id="QuitRunningVoipCloud"
+      Directory="INSTALL_ROOT"
+      ExeCommand="&quot;[INSTALL_ROOT]VoipCloud.exe&quot; --quit"
+      Execute="immediate"
+      Impersonate="yes"
+      Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="QuitRunningVoipCloud" Before="InstallValidate">1</Custom>
+    </InstallExecuteSequence>
+
     <UI Id="VoipCloud_InstallDir">
       <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
       <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />

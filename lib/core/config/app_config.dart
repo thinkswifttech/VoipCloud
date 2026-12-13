@@ -39,10 +39,8 @@ const bool multiAccountEnabled = bool.fromEnvironment(
   defaultValue: false,
 );
 
-/// The second account runs on Android and iPhone; desktop has no native
-/// support for it yet, even when the build flag is on.
-final bool multiAccountAvailable =
-    multiAccountEnabled && (Platform.isAndroid || Platform.isIOS);
+/// The second account runs on every platform when the build flag is on.
+final bool multiAccountAvailable = multiAccountEnabled;
 
 /// Optional origin of the BLF service; defaults to the directory origin.
 const String blfFeedBaseUrl = String.fromEnvironment('BLF_FEED_BASE_URL');

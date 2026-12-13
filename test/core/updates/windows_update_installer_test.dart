@@ -13,12 +13,15 @@ void main() {
   late Directory directory;
   const channel = MethodChannel('voipcloud/windows_update_test');
   MethodCall? lastCall;
+  int? freeBytes;
 
   setUp(() async {
     directory = await Directory.systemTemp.createTemp('voipcloud-update-test-');
     lastCall = null;
+    freeBytes = null;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
+          if (call.method == 'availableSpace') return freeBytes;
           lastCall = call;
           return null;
         });
@@ -35,7 +38,7 @@ void main() {
     build: 33,
     downloadUri: Uri.parse(
       'https://updates.example.test/desktop/'
-      'VoipCloud-1.0.1+33-windows-x64.msi',
+      'VoipCloud-1.0.1+33-windows-x64-user.msi',
     ),
     sha256: sha256.convert(bytes).toString(),
     releaseNotes: '',
@@ -45,7 +48,7 @@ void main() {
     const bytes = [1, 2, 3, 4];
     final file = File(
       '${directory.path}${Platform.pathSeparator}'
-      'VoipCloud-1.0.1+33-windows-x64.msi',
+      'VoipCloud-1.0.1+33-windows-x64-user.msi',
     );
     await file.writeAsBytes(bytes);
 
@@ -63,11 +66,54 @@ void main() {
     );
   });
 
+  test('too little free disk space stops the update before download', () async {
+    freeBytes = WindowsUpdateInstaller.minimumFreeBytes - 1;
+
+    await expectLater(
+      WindowsUpdateInstaller(
+        channel: channel,
+        cacheDirectory: directory,
+        isWindows: true,
+      ).install(releaseFor(const [1, 2, 3, 4])),
+      throwsA(isA<InsufficientStorageException>()),
+    );
+    expect(lastCall, isNull);
+  });
+
+  test('enough free disk space lets the update continue', () async {
+    freeBytes = WindowsUpdateInstaller.minimumFreeBytes;
+    const bytes = [1, 2, 3, 4];
+    await File(
+      '${directory.path}${Platform.pathSeparator}'
+      'VoipCloud-1.0.1+33-windows-x64-user.msi',
+    ).writeAsBytes(bytes);
+
+    await WindowsUpdateInstaller(
+      channel: channel,
+      cacheDirectory: directory,
+      isWindows: true,
+    ).install(releaseFor(bytes));
+
+    expect(lastCall?.method, 'install');
+  });
+
+  test('a per-user install can update without a prompt', () async {
+    expect(
+      await WindowsUpdateInstaller(
+        channel: channel,
+        cacheDirectory: directory,
+        isWindows: true,
+      ).canUpdateWithoutPrompt(),
+      // The test runner lives in a folder the current user can write to.
+      isTrue,
+    );
+  });
+
   test('active call prevents installer handoff', () async {
     const bytes = [1, 2, 3, 4];
     final file = File(
       '${directory.path}${Platform.pathSeparator}'
-      'VoipCloud-1.0.1+33-windows-x64.msi',
+      'VoipCloud-1.0.1+33-windows-x64-user.msi',
     );
     await file.writeAsBytes(bytes);
 
@@ -96,7 +142,7 @@ void main() {
     expect(
       await File(
         '${directory.path}${Platform.pathSeparator}'
-        'VoipCloud-1.0.1+33-windows-x64.msi',
+        'VoipCloud-1.0.1+33-windows-x64-user.msi',
       ).readAsBytes(),
       bytes,
     );
@@ -122,9 +168,7 @@ void main() {
     final release = DesktopRelease(
       version: original.version,
       build: original.build,
-      downloadUri: Uri.parse(
-        'https://updates.example.test/desktop/other.msi',
-      ),
+      downloadUri: Uri.parse('https://updates.example.test/desktop/other.msi'),
       sha256: original.sha256,
       releaseNotes: '',
     );

@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <algorithm>
+#include <map>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -37,6 +38,8 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+#include "headset_call_control.h"
 
 namespace {
 
@@ -1214,6 +1217,24 @@ class LinphoneApi {
     linphone_account_refresh_register =
         LoadSymbol<void (*)(LinphoneAccount*)>(
             "linphone_account_refresh_register");
+    linphone_account_params_set_idkey =
+        LoadSymbol<void (*)(LinphoneAccountParams*, const char*)>(
+            "linphone_account_params_set_idkey");
+    linphone_core_remove_account =
+        LoadSymbol<void (*)(LinphoneCore*, LinphoneAccount*)>(
+            "linphone_core_remove_account");
+    linphone_call_params_set_account =
+        LoadSymbol<void (*)(LinphoneCallParams*, LinphoneAccount*)>(
+            "linphone_call_params_set_account");
+    linphone_proxy_config_get_idkey =
+        LoadSymbol<const char* (*)(LinphoneProxyConfig*)>(
+            "linphone_proxy_config_get_idkey");
+    linphone_call_get_to_address =
+        LoadSymbol<const LinphoneAddress* (*)(const LinphoneCall*)>(
+            "linphone_call_get_to_address");
+    linphone_address_get_domain =
+        LoadSymbol<const char* (*)(const LinphoneAddress*)>(
+            "linphone_address_get_domain");
     linphone_account_get_error_info =
         LoadSymbol<const LinphoneErrorInfo* (*)(LinphoneAccount*)>(
             "linphone_account_get_error_info");
@@ -1550,6 +1571,17 @@ class LinphoneApi {
   int (*linphone_account_set_params)(LinphoneAccount*, LinphoneAccountParams*) =
       nullptr;
   void (*linphone_account_refresh_register)(LinphoneAccount*) = nullptr;
+  void (*linphone_account_params_set_idkey)(LinphoneAccountParams*,
+                                            const char*) = nullptr;
+  void (*linphone_core_remove_account)(LinphoneCore*, LinphoneAccount*) =
+      nullptr;
+  void (*linphone_call_params_set_account)(LinphoneCallParams*,
+                                           LinphoneAccount*) = nullptr;
+  const char* (*linphone_proxy_config_get_idkey)(LinphoneProxyConfig*) =
+      nullptr;
+  const LinphoneAddress* (*linphone_call_get_to_address)(const LinphoneCall*) =
+      nullptr;
+  const char* (*linphone_address_get_domain)(const LinphoneAddress*) = nullptr;
   const LinphoneErrorInfo* (*linphone_account_get_error_info)(
       LinphoneAccount*) = nullptr;
   int (*linphone_error_info_get_reason)(const LinphoneErrorInfo*) = nullptr;
@@ -1858,9 +1890,13 @@ class LinphoneWindowsBridge::Impl {
     } else if (method == "purgeAccount") {
       PurgeAccount(std::move(result));
     } else if (method == "makeCall") {
-      MakeCall(StringArg(ArgsMap(call), "destination"), std::move(result));
+      MakeCall(StringArg(ArgsMap(call), "destination"), std::move(result),
+               false, StringArg(ArgsMap(call), "accountId"));
     } else if (method == "dialFeatureCode") {
-      MakeCall(StringArg(ArgsMap(call), "code"), std::move(result), true);
+      MakeCall(StringArg(ArgsMap(call), "code"), std::move(result), true,
+               StringArg(ArgsMap(call), "accountId"));
+    } else if (method == "removeSecondaryAccount") {
+      RemoveSecondaryAccount(std::move(result));
     } else if (method == "acceptCall") {
       AcceptCall(StringArg(ArgsMap(call), "callId"), std::move(result));
     } else if (method == "rejectCall") {
@@ -1935,9 +1971,11 @@ class LinphoneWindowsBridge::Impl {
           BoolArg(ArgsMap(call), "diagnostic"),
           StringArg(ArgsMap(call), "subscriptionId"),
           IntArg(ArgsMap(call), "generation"),
-          StringListArg(ArgsMap(call), "additions"));
+          StringListArg(ArgsMap(call), "additions"), true,
+          StringArg(ArgsMap(call), "accountId"));
     } else if (method == "stopPresenceSubscriptions") {
-      StopPresenceSubscriptions(BoolArg(ArgsMap(call), "diagnostic") ? 2 : 1);
+      StopPresenceSubscriptions(BoolArg(ArgsMap(call), "diagnostic") ? 2 : 1,
+                                StringArg(ArgsMap(call), "accountId"));
       result->Success();
     } else if (method == "dispose") {
       Dispose();
@@ -2119,8 +2157,11 @@ class LinphoneWindowsBridge::Impl {
       return;
     }
 
-    sip_domain_ = StringArg(args, "domain");
+    const bool secondary = StringArg(args, "accountSlot") == "secondary";
+    const std::string domain = StringArg(args, "domain");
+    (secondary ? secondary_domain_ : sip_domain_) = domain;
     const auto username = StringArg(args, "sipUsername");
+    if (secondary) secondary_username_ = username;
     const auto auth_username_arg = StringArg(args, "authUsername");
     const auto auth_username =
         auth_username_arg.empty() ? username : auth_username_arg;
@@ -2128,32 +2169,43 @@ class LinphoneWindowsBridge::Impl {
     const auto ha1 = StringArg(args, "ha1");
     const auto algorithm = StringArg(args, "algorithm");
     const auto realm_arg = StringArg(args, "realm");
-    const auto realm = realm_arg.empty() ? sip_domain_ : realm_arg;
+    const auto realm = realm_arg.empty() ? domain : realm_arg;
     const auto auth_domain_arg = StringArg(args, "authDomain");
     const auto auth_domain =
         auth_domain_arg.empty() ? realm : auth_domain_arg;
     const auto registrar_arg = StringArg(args, "registrar");
-    const auto registrar = registrar_arg.empty() ? sip_domain_ : registrar_arg;
+    const auto registrar = registrar_arg.empty() ? domain : registrar_arg;
     const auto outbound_proxy = StringArg(args, "outboundProxy");
     const auto display_name = StringArg(args, "displayName");
     const auto transport = TransportType(StringArg(args, "transport"));
 
-    StopPresenceSubscriptionsLocked();
+    if (!secondary) StopPresenceSubscriptionsLocked();
 
-    if (username.empty() || sip_domain_.empty() || registrar.empty()) {
+    if (username.empty() || domain.empty() || registrar.empty()) {
       result->Error("LINPHONE_ERROR", "SIP account is missing username/domain.");
       return;
     }
 
-    if (api_.linphone_core_clear_accounts != nullptr) {
-      TraceNative("ConfigureAccount clear accounts begin");
-      api_.linphone_core_clear_accounts(core_);
-      TraceNative("ConfigureAccount clear accounts complete");
-    }
-    if (api_.linphone_core_clear_all_auth_info != nullptr) {
-      TraceNative("ConfigureAccount clear auth begin");
-      api_.linphone_core_clear_all_auth_info(core_);
-      TraceNative("ConfigureAccount clear auth complete");
+    if (secondary) {
+      // Replace only the second line; the primary account stays registered.
+      if (secondary_account_ != nullptr &&
+          api_.linphone_core_remove_account != nullptr) {
+        api_.linphone_core_remove_account(core_, secondary_account_);
+      }
+      secondary_account_ = nullptr;
+    } else {
+      if (api_.linphone_core_clear_accounts != nullptr) {
+        TraceNative("ConfigureAccount clear accounts begin");
+        api_.linphone_core_clear_accounts(core_);
+        TraceNative("ConfigureAccount clear accounts complete");
+      }
+      if (api_.linphone_core_clear_all_auth_info != nullptr) {
+        TraceNative("ConfigureAccount clear auth begin");
+        api_.linphone_core_clear_all_auth_info(core_);
+        TraceNative("ConfigureAccount clear auth complete");
+      }
+      // Clearing removes the second line too; the app re-adds it afterwards.
+      secondary_account_ = nullptr;
     }
 
     TraceNative("ConfigureAccount create auth begin");
@@ -2180,7 +2232,7 @@ class LinphoneWindowsBridge::Impl {
       TraceNative("ConfigureAccount add auth complete");
     }
 
-    const auto identity_uri = "sip:" + username + "@" + sip_domain_;
+    const auto identity_uri = "sip:" + username + "@" + domain;
     TraceNative("ConfigureAccount identity address begin");
     LinphoneAddress* identity =
         api_.linphone_factory_create_address(api_.linphone_factory_get(),
@@ -2246,19 +2298,24 @@ class LinphoneWindowsBridge::Impl {
       api_.linphone_account_params_set_contact_uri_parameters(
           params, DeviceDndContactParameters(nullptr, device_dnd_enabled_).c_str());
     }
+    if (secondary && api_.linphone_account_params_set_idkey != nullptr) {
+      api_.linphone_account_params_set_idkey(params, "secondary");
+    }
     TraceNative("ConfigureAccount create account begin");
-    account_ = api_.linphone_core_create_account(core_, params);
-    TraceNative(account_ != nullptr ? "ConfigureAccount create account complete"
-                                    : "ConfigureAccount create account returned null");
-    if (account_ == nullptr) {
+    LinphoneAccount* created = api_.linphone_core_create_account(core_, params);
+    TraceNative(created != nullptr ? "ConfigureAccount create account complete"
+                                   : "ConfigureAccount create account returned null");
+    if (created == nullptr) {
       result->Error("LINPHONE_ERROR", "Unable to create SIP account.");
       return;
     }
+    (secondary ? secondary_account_ : account_) = created;
     TraceNative("ConfigureAccount add account begin");
-    api_.linphone_core_add_account(core_, account_);
+    api_.linphone_core_add_account(core_, created);
     TraceNative("ConfigureAccount add account complete");
-    if (api_.linphone_core_set_default_account != nullptr) {
-      api_.linphone_core_set_default_account(core_, account_);
+    // The primary account stays the default account.
+    if (!secondary && api_.linphone_core_set_default_account != nullptr) {
+      api_.linphone_core_set_default_account(core_, created);
     }
     if (api_.linphone_address_unref != nullptr) {
       api_.linphone_address_unref(identity);
@@ -2273,7 +2330,10 @@ class LinphoneWindowsBridge::Impl {
         EncodableMap{{EncodableValue("status"),
                       EncodableValue(std::string("configuring"))},
                      {EncodableValue("message"),
-                      EncodableValue(std::string("SIP account configured"))}});
+                      EncodableValue(std::string("SIP account configured"))},
+                     {EncodableValue("accountId"),
+                      EncodableValue(std::string(secondary ? "secondary"
+                                                           : "primary"))}});
     result->Success();
     TraceNative("ConfigureAccount complete");
   }
@@ -2286,22 +2346,29 @@ class LinphoneWindowsBridge::Impl {
     if (!enabled) {
       StopPresenceSubscriptionsLocked();
     }
-    if (account_ != nullptr && api_.linphone_account_get_params != nullptr &&
+    bool applied = false;
+    if (api_.linphone_account_get_params != nullptr &&
         api_.linphone_account_params_clone != nullptr &&
         api_.linphone_account_set_params != nullptr &&
         api_.linphone_account_params_enable_register != nullptr) {
-      const auto* current_params = api_.linphone_account_get_params(account_);
-      LinphoneAccountParams* params =
-          api_.linphone_account_params_clone(current_params);
-      api_.linphone_account_params_enable_register(params, enabled ? 1 : 0);
-      api_.linphone_account_set_params(account_, params);
-      if (api_.linphone_account_params_unref != nullptr) {
-        api_.linphone_account_params_unref(params);
+      // Both phone lines follow the same register / unregister request.
+      for (LinphoneAccount* line : {account_, secondary_account_}) {
+        if (line == nullptr) continue;
+        const auto* current_params = api_.linphone_account_get_params(line);
+        LinphoneAccountParams* params =
+            api_.linphone_account_params_clone(current_params);
+        api_.linphone_account_params_enable_register(params, enabled ? 1 : 0);
+        api_.linphone_account_set_params(line, params);
+        if (api_.linphone_account_params_unref != nullptr) {
+          api_.linphone_account_params_unref(params);
+        }
+        if (api_.linphone_account_refresh_register != nullptr) {
+          api_.linphone_account_refresh_register(line);
+        }
+        applied = true;
       }
-      if (api_.linphone_account_refresh_register != nullptr) {
-        api_.linphone_account_refresh_register(account_);
-      }
-    } else if (api_.linphone_core_refresh_registers != nullptr) {
+    }
+    if (!applied && api_.linphone_core_refresh_registers != nullptr) {
       api_.linphone_core_refresh_registers(core_);
     }
     result->Success();
@@ -2343,12 +2410,15 @@ class LinphoneWindowsBridge::Impl {
       return;
     }
     device_dnd_enabled_ = enabled;
-    if (account_ != nullptr && api_.linphone_account_get_params != nullptr &&
+    // Both phone lines register with the flag, so this device is silenced on
+    // each of them.
+    for (LinphoneAccount* line : {account_, secondary_account_}) {
+    if (line != nullptr && api_.linphone_account_get_params != nullptr &&
         api_.linphone_account_params_clone != nullptr &&
         api_.linphone_account_set_params != nullptr &&
         api_.linphone_account_params_get_contact_uri_parameters != nullptr &&
         api_.linphone_account_params_set_contact_uri_parameters != nullptr) {
-      const auto* current = api_.linphone_account_get_params(account_);
+      const auto* current = api_.linphone_account_get_params(line);
       auto* params = current == nullptr ? nullptr : api_.linphone_account_params_clone(current);
       if (params == nullptr) {
         result->Error("DND_REGISTRATION_ERROR", "Unable to update call notifications.");
@@ -2358,16 +2428,17 @@ class LinphoneWindowsBridge::Impl {
       const auto updated = DeviceDndContactParameters(original, enabled);
       if (original == nullptr || updated != original) {
         api_.linphone_account_params_set_contact_uri_parameters(params, updated.c_str());
-        const auto status = api_.linphone_account_set_params(account_, params);
+        const auto status = api_.linphone_account_set_params(line, params);
         if (api_.linphone_account_params_unref != nullptr) api_.linphone_account_params_unref(params);
         if (status != 0) {
           result->Error("DND_REGISTRATION_ERROR", "Unable to update call notifications.");
           return;
         }
-        if (api_.linphone_account_refresh_register != nullptr) api_.linphone_account_refresh_register(account_);
+        if (api_.linphone_account_refresh_register != nullptr) api_.linphone_account_refresh_register(line);
       } else if (api_.linphone_account_params_unref != nullptr) {
         api_.linphone_account_params_unref(params);
       }
+    }
     }
     if (enabled) {
       LinphoneCall* call = CurrentCall();
@@ -2412,7 +2483,8 @@ class LinphoneWindowsBridge::Impl {
 
   void MakeCall(const std::string& destination,
                 std::unique_ptr<MethodResult> result,
-                bool feature_code = false) {
+                bool feature_code = false,
+                const std::string& account_id = std::string()) {
     TraceNative("Outgoing call request received");
     std::lock_guard<std::mutex> lock(core_mutex_);
     if (!EnsureReady(result.get())) {
@@ -2427,7 +2499,13 @@ class LinphoneWindowsBridge::Impl {
       result->Error("CALL_ACTIVE", "Feature code must wait until calls end.");
       return;
     }
-    const auto uri = NormalizeDestination(destination, sip_domain_);
+    const bool use_secondary = account_id == "secondary";
+    if (use_secondary && secondary_account_ == nullptr) {
+      result->Error("LINPHONE_ERROR", "The second line is not set up.");
+      return;
+    }
+    const auto uri = NormalizeDestination(
+        destination, use_secondary ? secondary_domain_ : sip_domain_);
     LinphoneAddress* address =
         api_.linphone_factory_create_address(api_.linphone_factory_get(),
                                              uri.c_str());
@@ -2441,8 +2519,22 @@ class LinphoneWindowsBridge::Impl {
       if (params != nullptr && api_.linphone_call_params_enable_video != nullptr) {
         api_.linphone_call_params_enable_video(params, 0);
       }
+      if (params != nullptr && use_secondary &&
+          api_.linphone_call_params_set_account != nullptr) {
+        api_.linphone_call_params_set_account(params, secondary_account_);
+      }
+    }
+    if (use_secondary && (params == nullptr ||
+                          api_.linphone_call_params_set_account == nullptr)) {
+      // Without call parameters the call would leave from the primary line.
+      if (api_.linphone_address_unref != nullptr) {
+        api_.linphone_address_unref(address);
+      }
+      result->Error("LINPHONE_ERROR", "Unable to place a call on the second line.");
+      return;
     }
     LinphoneCall* call = nullptr;
+    pending_call_account_id_ = use_secondary ? "secondary" : "primary";
     if (feature_code) {
       feature_code_previous_muted_ = microphone_muted_;
       ApplyMicrophoneMuted(true);
@@ -2458,6 +2550,7 @@ class LinphoneWindowsBridge::Impl {
       call = api_.linphone_core_invite_address(core_, address);
     }
     pending_feature_code_dial_ = false;
+    pending_call_account_id_.clear();
     if (api_.linphone_call_params_unref != nullptr && params != nullptr) {
       api_.linphone_call_params_unref(params);
     }
@@ -2469,6 +2562,7 @@ class LinphoneWindowsBridge::Impl {
       result->Error("LINPHONE_ERROR", "Unable to start call.");
       return;
     }
+    call_account_ids_[call] = use_secondary ? "secondary" : "primary";
     if (feature_code) {
       TrackFeatureCodeCall(call);
       EmitCall(call, 3);
@@ -3195,8 +3289,32 @@ class LinphoneWindowsBridge::Impl {
       if (feature_code_calls_.count(item.second)) continue;
       const int state = api_.linphone_call_get_state(item.second);
       local = local || state == 5;
-      early_media = early_media || state == 6;
+      if (state == 6) {
+        // Early media with no audio arriving (the server sent 183 but no
+        // ringback tone) must not silence the caller: fall back to local.
+        bool audio_flowing = false;
+        if (api_.linphone_call_get_audio_stats &&
+            api_.linphone_call_stats_get_download_bandwidth) {
+          auto* stats = api_.linphone_call_get_audio_stats(item.second);
+          if (stats) {
+            audio_flowing =
+                api_.linphone_call_stats_get_download_bandwidth(stats) > 1.0f;
+            if (api_.linphone_call_stats_unref) api_.linphone_call_stats_unref(stats);
+          }
+        }
+        early_media = early_media || audio_flowing;
+        local = local || !audio_flowing;
+      }
       conversation = conversation || state == 7 || state == 8;
+    }
+    // Log only changes so the trace shows why a caller heard (or missed) ringback.
+    const std::string decision = "ringback local=" + std::to_string(local) +
+        " network_audio=" + std::to_string(early_media) +
+        " conversation=" + std::to_string(conversation) +
+        " calls=" + std::to_string(live_calls_.size());
+    if (decision != last_ringback_decision_) {
+      last_ringback_decision_ = decision;
+      TraceNative(decision + " card=" + SelectedPlaybackCard());
     }
     const auto now = GetTickCount64();
     if (!live_calls_.empty() || now >= preview_ends_at_)
@@ -3550,13 +3668,39 @@ class LinphoneWindowsBridge::Impl {
     result->Success();
   }
 
+  // Removes only the second line. Its auth info stays in the core until the
+  // next primary reconfigure or purge clears all auth info (harmless: it only
+  // matters for a challenge from that realm).
+  void RemoveSecondaryAccount(std::unique_ptr<MethodResult> result) {
+    std::lock_guard<std::mutex> lock(core_mutex_);
+    if (core_ != nullptr && secondary_account_ != nullptr &&
+        api_.linphone_core_remove_account != nullptr) {
+      api_.linphone_core_remove_account(core_, secondary_account_);
+    }
+    secondary_account_ = nullptr;
+    secondary_username_.clear();
+    secondary_domain_.clear();
+    owner_->EnqueueEvent(
+        "registration",
+        EncodableMap{{EncodableValue("status"),
+                      EncodableValue(std::string("unregistered"))},
+                     {EncodableValue("message"), EncodableValue()},
+                     {EncodableValue("accountId"),
+                      EncodableValue(std::string("secondary"))}});
+    TraceNative("Removed the second SIP account");
+    result->Success();
+  }
+
   void PurgeAccount(std::unique_ptr<MethodResult> result) {
     std::lock_guard<std::mutex> lock(core_mutex_);
     ClearCallHistoryOutbox();
     detached_call_events_.clear();
     if (core_ == nullptr) {
       account_ = nullptr;
+      secondary_account_ = nullptr;
       sip_domain_.clear();
+      secondary_username_.clear();
+      secondary_domain_.clear();
       result->Success();
       return;
     }
@@ -3570,7 +3714,11 @@ class LinphoneWindowsBridge::Impl {
       api_.linphone_core_clear_all_auth_info(core_);
     }
     account_ = nullptr;
+    secondary_account_ = nullptr;
     sip_domain_.clear();
+    secondary_username_.clear();
+    secondary_domain_.clear();
+    call_account_ids_.clear();
     TraceNative("Purged logged-out SIP account");
     result->Success();
   }
@@ -3579,7 +3727,8 @@ class LinphoneWindowsBridge::Impl {
       std::vector<std::string> extensions,
       std::unique_ptr<MethodResult> result, bool diagnostic = false,
       const std::string& subscription_id = "", int generation = 0,
-      std::vector<std::string> additions = {}, bool reconcile_set = true) {
+      std::vector<std::string> additions = {}, bool reconcile_set = true,
+      const std::string& account_id = std::string()) {
     std::lock_guard<std::mutex> lock(core_mutex_);
     if (!diagnostic && ((!reconcile_set && generation != desired_presence_generation_) ||
         (reconcile_set && generation < desired_presence_generation_))) {
@@ -3587,6 +3736,13 @@ class LinphoneWindowsBridge::Impl {
       return;
     }
     if (!EnsureReady(result.get())) {
+      return;
+    }
+    // Only the Do Not Disturb hint is watched for the second line; busy lamps
+    // stay on the first line.
+    const bool use_secondary = diagnostic && account_id == "secondary";
+    if (use_secondary && secondary_account_ == nullptr) {
+      result->Error("LINPHONE_ERROR", "The second line is not set up.");
       return;
     }
     if (api_.linphone_core_create_subscribe == nullptr ||
@@ -3658,7 +3814,7 @@ class LinphoneWindowsBridge::Impl {
     }
 
     if (diagnostic) {
-      StopPresenceSubscriptionsLocked(2);
+      StopPresenceSubscriptionsLocked(2, use_secondary ? "secondary" : "primary");
     } else if (reconcile_set) {
       desired_presence_targets_ = extensions;
       desired_presence_set_ = std::unordered_set<std::string>(extensions.begin(), extensions.end());
@@ -3696,8 +3852,8 @@ class LinphoneWindowsBridge::Impl {
                                  subscription_id, generation);
         continue;
       }
-      const std::string destination =
-          NormalizeDestination(extension, sip_domain_);
+      const std::string destination = NormalizeDestination(
+          extension, use_secondary ? secondary_domain_ : sip_domain_);
       LinphoneAddress* address =
           api_.linphone_factory_create_address(factory, destination.c_str());
       if (address == nullptr) {
@@ -3705,8 +3861,18 @@ class LinphoneWindowsBridge::Impl {
                                  subscription_id, generation);
         continue;
       }
+      // A subscription leaves from the core's default account, so the second
+      // line becomes the default just long enough to create it.
+      const bool swap_default = use_secondary && account_ != nullptr &&
+                                api_.linphone_core_set_default_account != nullptr;
+      if (swap_default) {
+        api_.linphone_core_set_default_account(core_, secondary_account_);
+      }
       LinphoneEvent* event = api_.linphone_core_create_subscribe(
           core_, address, package.first, diagnostic && subscription_id.empty() ? 120 : 300);
+      if (swap_default) {
+        api_.linphone_core_set_default_account(core_, account_);
+      }
       if (api_.linphone_address_unref != nullptr) {
         api_.linphone_address_unref(address);
       }
@@ -3720,6 +3886,7 @@ class LinphoneWindowsBridge::Impl {
             event, "Accept", package.second);
       }
       presence_subscriptions_[event] = {extension, package.first};
+      if (use_secondary) secondary_presence_events_.insert(event);
       presence_subscription_ids_[event] = subscription_id;
       presence_subscription_generations_[event] = generation;
       presence_subscription_index_.insert(index_key);
@@ -3747,16 +3914,21 @@ class LinphoneWindowsBridge::Impl {
           found->second.second + "|" + presence_subscription_ids_[event]);
     }
     presence_subscriptions_.erase(event);
+    secondary_presence_events_.erase(event);
     presence_subscription_ids_.erase(event);
     presence_subscription_generations_.erase(event);
   }
 
-  void StopPresenceSubscriptions(int scope = 0) {
+  void StopPresenceSubscriptions(int scope = 0,
+                                 const std::string& account_id = std::string()) {
     std::lock_guard<std::mutex> lock(core_mutex_);
-    StopPresenceSubscriptionsLocked(scope);
+    StopPresenceSubscriptionsLocked(scope, account_id);
   }
 
-  void StopPresenceSubscriptionsLocked(int scope = 0) {
+  // [account_id] "primary" or "secondary" limits the stop to that line's
+  // subscriptions; empty stops them all.
+  void StopPresenceSubscriptionsLocked(
+      int scope = 0, const std::string& account_id = std::string()) {
     if (scope != 2) {
       desired_presence_targets_.clear();
       desired_presence_set_.clear();
@@ -3767,6 +3939,11 @@ class LinphoneWindowsBridge::Impl {
     for (const auto& entry : presence_subscriptions_) {
       const bool diagnostic = entry.second.first.rfind("*76", 0) == 0;
       if ((scope == 1 && diagnostic) || (scope == 2 && !diagnostic)) continue;
+      if (!account_id.empty() &&
+          (secondary_presence_events_.count(entry.first) != 0) !=
+              (account_id == "secondary")) {
+        continue;
+      }
       subscriptions.push_back(entry.first);
     }
     for (LinphoneEvent* event : subscriptions) {
@@ -3819,6 +3996,54 @@ class LinphoneWindowsBridge::Impl {
       return nullptr;
     }
     return CurrentCall();
+  }
+
+  // Tells a connected headset what the phone is doing (lights its call
+  // indicator and makes its button presses mean answer / hang up).
+  void UpdateHeadset(const std::string& caller) {
+    if (!headset_ || api_.linphone_call_get_state == nullptr) return;
+    HeadsetCallState state;
+    for (const auto& item : live_calls_) {
+      if (item.second == nullptr || feature_code_calls_.count(item.second)) continue;
+      const int s = api_.linphone_call_get_state(item.second);
+      if (s == 1 || s == 2 || s == 17) {
+        state.incoming = true;
+        state.caller = caller;
+      } else if (s >= 3 && s <= 6) {
+        state.outgoing = true;
+      } else if (s != 13 && s != 14 && s != 19) {
+        state.active = true;
+      }
+    }
+    headset_->Update(state);
+  }
+
+  // A headset button was pressed. Runs on a Windows worker thread.
+  void OnHeadsetAction(HeadsetAction action) {
+    std::lock_guard<std::mutex> lock(core_mutex_);
+    if (core_ == nullptr || api_.linphone_call_get_state == nullptr) return;
+    LinphoneCall* incoming = nullptr;
+    LinphoneCall* current = nullptr;
+    for (const auto& item : live_calls_) {
+      if (item.second == nullptr || feature_code_calls_.count(item.second)) continue;
+      const int s = api_.linphone_call_get_state(item.second);
+      if (s == 1 || s == 2 || s == 17) {
+        incoming = item.second;
+      } else if (s != 13 && s != 14 && s != 19) {
+        current = item.second;
+      }
+    }
+    if (action == HeadsetAction::Answer) {
+      if (incoming != nullptr && api_.linphone_call_accept != nullptr) {
+        api_.linphone_call_accept(incoming);
+      }
+    } else if (incoming != nullptr && current == nullptr) {
+      if (api_.linphone_call_decline != nullptr) {
+        api_.linphone_call_decline(incoming, kLinphoneReasonBusy);
+      }
+    } else if (current != nullptr && api_.linphone_call_terminate != nullptr) {
+      api_.linphone_call_terminate(current);
+    }
   }
 
   LinphoneCall* FirstLiveCall() const {
@@ -3907,9 +4132,16 @@ class LinphoneWindowsBridge::Impl {
       std::string registration_message = message == nullptr
                                              ? std::string()
                                              : std::string(message);
+      const char* idkey =
+          config != nullptr &&
+                  active_impl_->api_.linphone_proxy_config_get_idkey != nullptr
+              ? active_impl_->api_.linphone_proxy_config_get_idkey(config)
+              : nullptr;
+      const bool secondary = idkey != nullptr &&
+                             std::string(idkey) == "secondary";
       if (state == 4) {
         registration_message = active_impl_->RegistrationFailureDetails(
-            registration_message);
+            registration_message, secondary);
       }
       active_impl_->owner_->EnqueueEvent(
           "registration",
@@ -3918,16 +4150,21 @@ class LinphoneWindowsBridge::Impl {
                        {EncodableValue("message"),
                         registration_message.empty()
                             ? EncodableValue()
-                            : EncodableValue(registration_message)}});
+                            : EncodableValue(registration_message)},
+                       {EncodableValue("accountId"),
+                        EncodableValue(std::string(secondary ? "secondary"
+                                                             : "primary"))}});
     }
   }
 
-  std::string RegistrationFailureDetails(const std::string& fallback) {
-    if (account_ == nullptr || api_.linphone_account_get_error_info == nullptr) {
+  std::string RegistrationFailureDetails(const std::string& fallback,
+                                         bool secondary = false) {
+    LinphoneAccount* failing = secondary ? secondary_account_ : account_;
+    if (failing == nullptr || api_.linphone_account_get_error_info == nullptr) {
       return fallback;
     }
     const LinphoneErrorInfo* error_info =
-        api_.linphone_account_get_error_info(account_);
+        api_.linphone_account_get_error_info(failing);
     if (error_info == nullptr) {
       return fallback;
     }
@@ -4126,6 +4363,8 @@ class LinphoneWindowsBridge::Impl {
     }
     const bool terminal = state == 13 || state == 14 || state == 19;
     const std::string call_id = PointerId(call);
+    const std::string call_account_id = AccountIdForCall(call);
+    if (state == 19) call_account_ids_.erase(call);
     const int64_t event_at_ms = CurrentEpochMilliseconds();
     int64_t durable_started_at_ms = 0;
     if (api_.linphone_call_get_call_log != nullptr &&
@@ -4190,6 +4429,7 @@ class LinphoneWindowsBridge::Impl {
                 api_.linphone_call_get_dir(call) == 1
             ? "incoming"
             : "outgoing";
+    UpdateHeadset(remote_name);
     std::vector<EncodableValue> audio_endpoints;
     std::string audio_route;
     std::string current_endpoint_id;
@@ -4264,7 +4504,9 @@ class LinphoneWindowsBridge::Impl {
                      {EncodableValue("stateMessage"),
                       EncodableValue(termination_message)},
                      {EncodableValue("isMuted"),
-                      EncodableValue(microphone_muted_)}};
+                      EncodableValue(microphone_muted_)},
+                     {EncodableValue("accountId"),
+                      EncodableValue(call_account_id)}};
     if (include_audio_details) {
       payload.emplace(EncodableValue("isSpeakerEnabled"),
                       EncodableValue(audio_route == "speaker"));
@@ -4278,6 +4520,40 @@ class LinphoneWindowsBridge::Impl {
                       EncodableValue(audio_endpoints));
     }
     return payload;
+  }
+
+  // The line a call belongs to: calls we placed remember it; an incoming
+  // call is on the second line when it was addressed to that identity.
+  std::string AccountIdForCall(LinphoneCall* call) {
+    const auto known = call_account_ids_.find(call);
+    if (known != call_account_ids_.end()) return known->second;
+    if (!pending_call_account_id_.empty()) {
+      call_account_ids_[call] = pending_call_account_id_;
+      return pending_call_account_id_;
+    }
+    std::string line = "primary";
+    if (secondary_account_ != nullptr && !secondary_username_.empty() &&
+        api_.linphone_call_get_to_address != nullptr &&
+        api_.linphone_address_get_username != nullptr &&
+        api_.linphone_address_get_domain != nullptr) {
+      const LinphoneAddress* to = api_.linphone_call_get_to_address(call);
+      const char* user = to == nullptr ? nullptr
+                                       : api_.linphone_address_get_username(to);
+      const char* host = to == nullptr ? nullptr
+                                       : api_.linphone_address_get_domain(to);
+      auto lower = [](std::string text) {
+        std::transform(text.begin(), text.end(), text.begin(),
+                       [](unsigned char c) { return std::tolower(c); });
+        return text;
+      };
+      if (user != nullptr && host != nullptr &&
+          lower(user) == lower(secondary_username_) &&
+          lower(host) == lower(secondary_domain_)) {
+        line = "secondary";
+      }
+    }
+    call_account_ids_[call] = line;
+    return line;
   }
 
   void TrackFeatureCodeCall(LinphoneCall* call) {
@@ -4352,6 +4628,18 @@ class LinphoneWindowsBridge::Impl {
   int desired_presence_generation_ = -1;
   std::unordered_set<std::string> presence_subscription_index_;
   std::string sip_domain_;
+  // Second phone line. The app registers it after the primary account; a
+  // primary reconfigure clears every account, so the app re-adds it.
+  LinphoneAccount* secondary_account_ = nullptr;
+  std::string secondary_username_;
+  std::string secondary_domain_;
+  std::map<LinphoneCall*, std::string> call_account_ids_;
+  // Set while an outgoing call is being created: Linphone may report the
+  // call's first state before the call object is returned to us.
+  std::string pending_call_account_id_;
+  // Phone-system Do Not Disturb watchers sent from the second line (every
+  // other subscription, including all busy lamps, belongs to the first line).
+  std::unordered_set<LinphoneEvent*> secondary_presence_events_;
   std::string sip_instance_id_;
   std::string ringtone_source_path_;
   std::string waiting_tone_path_;
@@ -4364,6 +4652,7 @@ class LinphoneWindowsBridge::Impl {
   int call_audio_level_ = 70;
   int applied_media_level_ = -1;
   ULONGLONG next_ringback_cycle_ = 0;
+  std::string last_ringback_decision_;
   ULONGLONG preview_ends_at_ = 0;
   std::vector<std::wstring> tone_files_;
   std::mutex core_mutex_;
@@ -4385,6 +4674,10 @@ class LinphoneWindowsBridge::Impl {
   std::unique_ptr<EventSink> message_sink_;
   std::unique_ptr<EventSink> presence_sink_;
   std::vector<EncodableMap> detached_call_events_;
+  // Keep last: it is created after, and stopped before, everything it reaches.
+  std::unique_ptr<HeadsetCallControl> headset_ =
+      std::make_unique<HeadsetCallControl>(
+          [this](HeadsetAction action) { OnHeadsetAction(action); });
 };
 
 LinphoneWindowsBridge::Impl* LinphoneWindowsBridge::Impl::active_impl_ =

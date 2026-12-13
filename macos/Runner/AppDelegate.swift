@@ -45,6 +45,14 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
     }
   }
 
+  override func applicationWillTerminate(_ notification: Notification) {
+    // Quit, an update restart, log-out and shutdown all end here. Un-register
+    // the phone line first so the server stops ringing this device at once.
+    (NSApp.windows.first(where: { $0 is MainFlutterWindow }) as? MainFlutterWindow)?
+      .shutdownPhone()
+    super.applicationWillTerminate(notification)
+  }
+
   override func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
     // Desktop SIP has no mobile-style process wake. Keep the Flutter engine and
     // Linphone core alive after the user closes the window so registrations and
@@ -110,7 +118,10 @@ class AppDelegate: FlutterAppDelegate, UNUserNotificationCenterDelegate {
   private func showMainWindow() {
     DispatchQueue.main.async {
       NSApp.activate(ignoringOtherApps: true)
-      if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+      // Always the main window, never a helper window a plugin may own.
+      let window = NSApp.windows.first(where: { $0 is MainFlutterWindow })
+        ?? NSApp.windows.first(where: { $0.canBecomeMain })
+      if let window {
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
       }

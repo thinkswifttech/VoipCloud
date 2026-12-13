@@ -3,4 +3,16 @@
   <CPackWiXFragment Id="CM_SHORTCUT_DESKTOP">
     <Condition>CREATE_DESKTOP_SHORTCUT = "1"</Condition>
   </CPackWiXFragment>
+  <!--
+    This per-user package must not sit next to the earlier all-users package
+    (UpgradeCode 8D72D853-...): two copies would both register the phone
+    line. Detect it and ask the person to remove it first (that needs an
+    administrator once, in Settings > Apps).
+  -->
+  <CPackWiXFragment Id="#PRODUCT">
+    <Upgrade Id="8D72D853-EE12-4E7E-A33C-9C1777F99F35">
+      <UpgradeVersion Property="OLD_ALLUSERS_INSTALL" Minimum="0.0.0" IncludeMinimum="yes" OnlyDetect="yes" />
+    </Upgrade>
+    <Condition Message="An earlier all-users version of VoipCloud is installed. Remove it in Settings, Apps, Installed apps, then run this setup again.">NOT OLD_ALLUSERS_INSTALL</Condition>
+  </CPackWiXFragment>
 </CPackWiXPatch>

@@ -70,23 +70,23 @@ class LineChip extends StatelessWidget {
   Widget build(BuildContext context) {
     final tone = LineTone.of(context, info.colorValue);
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
       decoration: BoxDecoration(
         color: tone.soft,
-        borderRadius: BorderRadius.circular(8),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [
-          LineDot(colorValue: info.colorValue, size: 6),
-          const SizedBox(width: 6),
+          LineDot(colorValue: info.colorValue, size: 8),
+          const SizedBox(width: 8),
           Flexible(
             child: Text(
               info.label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: AppTheme.digits(
-                Theme.of(context).textTheme.labelMedium?.copyWith(
+                Theme.of(context).textTheme.titleSmall?.copyWith(
                   color: tone.onSoft,
                   fontWeight: FontWeight.w600,
                 ),
@@ -333,7 +333,7 @@ class CallLineBadge extends ConsumerWidget {
       children: [
         Text(
           '$prefix ',
-          style: Theme.of(context).textTheme.labelMedium?.copyWith(
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
             color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
         ),

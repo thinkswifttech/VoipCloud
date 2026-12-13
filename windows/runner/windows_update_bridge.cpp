@@ -118,6 +118,19 @@ WindowsUpdateBridge::WindowsUpdateBridge(flutter::BinaryMessenger* messenger,
   channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<EncodableValue>> result) {
+        if (call.method_name() == "availableSpace") {
+          // Free bytes where the update is downloaded; null when unknown.
+          std::vector<wchar_t> folder(MAX_PATH + 1);
+          ULARGE_INTEGER available{};
+          if (GetTempPathW(static_cast<DWORD>(folder.size()), folder.data()) &&
+              GetDiskFreeSpaceExW(folder.data(), &available, nullptr, nullptr)) {
+            result->Success(
+                EncodableValue(static_cast<int64_t>(available.QuadPart)));
+          } else {
+            result->Success();
+          }
+          return;
+        }
         if (call.method_name() != "install") {
           result->NotImplemented();
           return;

@@ -28,6 +28,7 @@ import '../data/message_image_normalizer.dart';
 import 'linkified_text.dart';
 import 'message_text_presentation.dart';
 import '../../accounts/domain/account_line.dart';
+import '../../../shared/utils/sentence_capitalization.dart';
 import '../../accounts/presentation/accounts_controller.dart';
 import '../../accounts/presentation/line_widgets.dart';
 import 'messages_providers.dart';
@@ -471,6 +472,12 @@ class _MessageThreadScreenState extends ConsumerState<MessageThreadScreen> {
                                       !_isSending,
                                   minLines: 1,
                                   maxLines: 5,
+                                  textCapitalization:
+                                      TextCapitalization.sentences,
+                                  inputFormatters: const [
+                                    SentenceCapitalizationFormatter(),
+                                  ],
+                                  spellCheckConfiguration: messageSpellCheck(),
                                   textInputAction: TextInputAction.newline,
                                   decoration: InputDecoration(
                                     hintText: !canReplyToRemote

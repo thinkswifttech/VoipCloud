@@ -12,6 +12,7 @@ import '../../contacts/presentation/contacts_providers.dart';
 import '../../directory/presentation/directory_providers.dart';
 import '../data/message_image_normalizer.dart';
 import '../domain/messaging_repository.dart';
+import '../../../shared/utils/sentence_capitalization.dart';
 import 'messages_providers.dart';
 import 'messaging_lines.dart';
 import 'shared_content.dart';
@@ -284,6 +285,8 @@ class _ShareToMessageScreenState extends ConsumerState<ShareToMessageScreen> {
                     minLines: 1,
                     maxLines: 5,
                     textCapitalization: TextCapitalization.sentences,
+                    inputFormatters: const [SentenceCapitalizationFormatter()],
+                    spellCheckConfiguration: messageSpellCheck(),
                     decoration: InputDecoration(
                       labelText: content.files.isEmpty ? 'Message' : 'Caption',
                       border: const OutlineInputBorder(),

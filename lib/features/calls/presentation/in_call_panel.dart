@@ -272,7 +272,10 @@ class _InCallPanelState extends ConsumerState<InCallPanel> {
     final quality = _quality;
     final qualityScore = quality?.currentQuality;
     final qualityColor = _qualityColor(qualityScore);
-    final qualityLabel = quality?.qualityLabel ?? 'Checking…';
+    // Quality is only readable once the call is answered; before that say what is happening.
+    final qualityLabel =
+        quality?.qualityLabel ??
+        (call.status == CallStatus.active ? 'Checking…' : 'Calling…');
     final bars = _qualityBars(qualityScore);
     final durationLabel = _durationLabel(call);
     final waiting = selectWaitingCall(calls, excludingId: call.id);

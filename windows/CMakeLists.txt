@@ -101,7 +101,8 @@ install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${INSTALL_BUNDLE_ROOT}"
 # runs from the user's temporary directory while Windows replaces VoipCloud.
 add_executable(VoipCloudUpdater WIN32 "runner/update_helper.cpp")
 apply_standard_settings(VoipCloudUpdater)
-target_link_libraries(VoipCloudUpdater PRIVATE "bcrypt.lib" "shell32.lib")
+target_link_libraries(VoipCloudUpdater PRIVATE "bcrypt.lib" "shell32.lib"
+  "msi.lib" "wintrust.lib")
 install(TARGETS VoipCloudUpdater RUNTIME DESTINATION "${INSTALL_BUNDLE_ROOT}"
   COMPONENT Runtime)
 
@@ -234,11 +235,20 @@ set(CPACK_PACKAGE_EXECUTABLES "VoipCloud" "VoipCloud")
 # in-app taskbar pin offer; MSI never pins the application directly.
 set(CPACK_CREATE_DESKTOP_LINKS "VoipCloud")
 set(CPACK_WIX_UI_REF "VoipCloud_InstallDir")
+# CMake's own WiX template with one change: the old version is removed after
+# the new one is installed (see the comment in installer/WIX.template.in).
+set(CPACK_WIX_TEMPLATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/installer/WIX.template.in")
 set(CPACK_WIX_EXTRA_SOURCES
   "${CMAKE_CURRENT_SOURCE_DIR}/installer/voipcloud_options.wxs")
 set(CPACK_WIX_PATCH_FILE
   "${CMAKE_CURRENT_SOURCE_DIR}/installer/desktop_shortcut_patch.xml")
-set(CPACK_WIX_UPGRADE_GUID "8D72D853-EE12-4E7E-A33C-9C1777F99F35")
+# Per-user install: no administrator approval to install or to update, no
+# SYSTEM task. The all-users (Program Files) package used UpgradeCode
+# 8D72D853-EE12-4E7E-A33C-9C1777F99F35; this package has its own, and refuses to
+# install next to it (see installer/desktop_shortcut_patch.xml).
+set(CPACK_WIX_INSTALL_SCOPE "perUser")
+set(CPACK_WIX_UPGRADE_GUID "E2181867-3B59-4A2D-A3E5-C9BC6ED2C588")
 set(CPACK_WIX_PRODUCT_ICON
   "${CMAKE_CURRENT_SOURCE_DIR}/runner/resources/app_icon.ico")
 set(CPACK_WIX_PROPERTY_ARPURLINFOABOUT "https://voipcloud.ca")

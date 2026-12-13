@@ -5,10 +5,129 @@ import CoreAudio
 import FlutterMacOS
 import Foundation
 import UserNotifications
+import IOKit.hid
 
 #if canImport(linphonesw)
 import linphonesw
 #endif
+
+/// Lets a USB headset's call buttons answer and end calls, and lights its
+/// off-hook indicator while a call is up. It reads the standard HID Telephony
+/// buttons, so any compliant headset (Jabra, Poly, EPOS, Logitech, ...) works
+/// without vendor software. Without a headset, or if macOS refuses access (the
+/// sandboxed App Store build needs the USB entitlement), it simply does nothing.
+final class HeadsetCallControl {
+  enum Action {
+    /// The hook-switch button: answers a ringing call, else ends the current one.
+    case toggle
+    /// A dedicated hang-up button: declines a ringing call, else ends the current one.
+    case hangUp
+  }
+
+  private static let telephonyPage = 0x0B
+  private static let hookSwitch = 0x20
+  private static let dropCall = 0x26
+  private static let ledPage = 0x08
+  private static let offHookLED = 0x17
+  /// Some headsets report a press and its release; ignore the release.
+  private static let minimumGap: TimeInterval = 0.5
+
+  private let onAction: (Action) -> Bool
+  private var manager: IOHIDManager?
+  private var offHookElements: [UnsafeMutableRawPointer: (IOHIDDevice, IOHIDElement)] = [:]
+  private var lastHookLevel: [UnsafeMutableRawPointer: Int] = [:]
+  private var lastActionAt = Date.distantPast
+  private var offHook = false
+
+  /// `onAction` returns true when it did something (answered or ended a call).
+  init(onAction: @escaping (Action) -> Bool) {
+    self.onAction = onAction
+    let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+    let matching: [String: Any] = ["DeviceUsagePage": Self.telephonyPage]
+    IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
+    let context = Unmanaged.passUnretained(self).toOpaque()
+    IOHIDManagerRegisterDeviceMatchingCallback(manager, { context, _, _, device in
+      guard let context else { return }
+      Unmanaged<HeadsetCallControl>.fromOpaque(context).takeUnretainedValue().deviceAdded(device)
+    }, context)
+    IOHIDManagerRegisterDeviceRemovalCallback(manager, { context, _, _, device in
+      guard let context else { return }
+      Unmanaged<HeadsetCallControl>.fromOpaque(context).takeUnretainedValue().deviceRemoved(device)
+    }, context)
+    IOHIDManagerRegisterInputValueCallback(manager, { context, _, _, value in
+      guard let context else { return }
+      Unmanaged<HeadsetCallControl>.fromOpaque(context).takeUnretainedValue().input(value)
+    }, context)
+    IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    if IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone)) == kIOReturnSuccess {
+      self.manager = manager
+    } else {
+      IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    }
+  }
+
+  func stop() {
+    guard let manager else { return }
+    setOffHook(false)
+    IOHIDManagerUnscheduleFromRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue)
+    IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+    self.manager = nil
+    offHookElements.removeAll()
+  }
+
+  deinit { stop() }
+
+  /// Mirrors the phone onto the headset's off-hook indicator (on while a call
+  /// is dialing or connected) so its own state stays in step with ours.
+  func setOffHook(_ value: Bool) {
+    offHook = value
+    for (_, pair) in offHookElements {
+      let hidValue = IOHIDValueCreateWithIntegerValue(kCFAllocatorDefault, pair.1, 0, value ? 1 : 0)
+      _ = IOHIDDeviceSetValue(pair.0, pair.1, hidValue)
+    }
+  }
+
+  private func deviceAdded(_ device: IOHIDDevice) {
+    let key = Unmanaged.passUnretained(device).toOpaque()
+    let matching: [String: Any] = ["UsagePage": Self.ledPage, "Usage": Self.offHookLED]
+    if let elements = IOHIDDeviceCopyMatchingElements(device, matching as CFDictionary, IOOptionBits(kIOHIDOptionsTypeNone)) as? [IOHIDElement],
+       let element = elements.first {
+      offHookElements[key] = (device, element)
+      setOffHook(offHook)
+    }
+  }
+
+  private func deviceRemoved(_ device: IOHIDDevice) {
+    let key = Unmanaged.passUnretained(device).toOpaque()
+    offHookElements.removeValue(forKey: key)
+    lastHookLevel.removeValue(forKey: key)
+  }
+
+  private func input(_ value: IOHIDValue) {
+    let element = IOHIDValueGetElement(value)
+    guard Int(IOHIDElementGetUsagePage(element)) == Self.telephonyPage else { return }
+    let level = IOHIDValueGetIntegerValue(value)
+    switch Int(IOHIDElementGetUsage(element)) {
+    case Self.hookSwitch:
+      // The hook switch reports the headset's own on/off-hook state, and some
+      // models send a press and a release. Any change counts as one press.
+      let key = Unmanaged.passUnretained(IOHIDElementGetDevice(element)).toOpaque()
+      let previous = lastHookLevel[key] ?? 0
+      lastHookLevel[key] = level
+      if previous != level { fire(.toggle) }
+    case Self.dropCall:
+      if level != 0 { fire(.hangUp) }
+    default:
+      break
+    }
+  }
+
+  private func fire(_ action: Action) {
+    let now = Date()
+    guard now.timeIntervalSince(lastActionAt) > Self.minimumGap else { return }
+    if onAction(action) { lastActionAt = now }
+  }
+}
 
 #if canImport(linphonesw)
 /// Matches mobile: original 440 Hz / 400 ms tone, 25 ms soft edges.
@@ -101,6 +220,11 @@ final class LinphoneFlutterBridge {
   private let messageEvents = LinphoneEventStreamHandler()
   private let presenceEvents = LinphoneEventStreamHandler()
   private let controller: LinphoneController
+
+  /// See `LinphoneController.shutdown`.
+  func shutdown() {
+    controller.shutdown()
+  }
 
   init(binaryMessenger: FlutterBinaryMessenger) {
     controller = LinphoneControllerFactory.make(
@@ -410,6 +534,8 @@ private enum DesktopAudioVolumeStore {
 
 private protocol LinphoneController {
   func handle(call: FlutterMethodCall, result: @escaping FlutterResult)
+  /// Releases the phone line and stops the call engine; used when the app quits.
+  func shutdown()
 }
 
 private enum LinphoneControllerFactory {
@@ -433,6 +559,8 @@ private enum LinphoneControllerFactory {
 }
 
 private final class UnavailableLinphoneController: LinphoneController {
+  func shutdown() {}
+
   func handle(call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "setNativeDnd":
@@ -502,19 +630,33 @@ private final class NativeLinphoneController: LinphoneController {
   private var waitingAlertTimer: Timer?
   private var waitingPreviewPlayer: AVAudioPlayer?
   private var account: Account?
+  // Second phone line. The app registers it after the primary account; a
+  // primary reconfigure clears every account, so the app re-adds it.
+  private var secondaryAccount: Account?
+  private var secondaryUsername = ""
+  private var secondaryDomain = ""
+  private var callLineIds: [ObjectIdentifier: String] = [:]
+  // Set while an outgoing call is being created: the first call event can
+  // arrive before the call object is returned.
+  private var pendingCallLine: String?
   private var delegate: CoreDelegateStub?
+  private var headset: HeadsetCallControl?
   private var calls: [String: Call] = [:]
   private var featureCodeCalls = Set<ObjectIdentifier>()
   private var featureCodeTerminateScheduled = Set<ObjectIdentifier>()
   private var featureCodePreviousMicEnabled: Bool?
   private var pendingFeatureCodeDial = false
   private var presenceSubscriptions: [ObjectIdentifier: (Event, String, String, String, Int)] = [:]
+  // Phone-system Do Not Disturb watchers sent from the second line (every other
+  // subscription, including all busy lamps, belongs to the first line).
+  private var secondaryPresenceKeys = Set<ObjectIdentifier>()
   private var desiredPresenceTargets: [String] = []
   private var desiredPresenceSet = Set<String>()
   private var desiredPresenceGeneration = -1
   private var presenceSubscriptionIndex = Set<String>()
 
   private func removePresenceSubscription(_ key: ObjectIdentifier) -> (Event, String, String, String, Int)? {
+    secondaryPresenceKeys.remove(key)
     guard let value = presenceSubscriptions.removeValue(forKey: key) else { return nil }
     presenceSubscriptionIndex.remove("\(value.1)|\(value.2)|\(value.3)")
     return value
@@ -560,6 +702,29 @@ private final class NativeLinphoneController: LinphoneController {
     })
   }
 
+  /// Called when the app is quitting (Quit, an update restart, log-out or
+  /// shutdown). Dart never runs on the way out, so without this the phone line
+  /// would stay registered on the server and calls would keep ringing a device
+  /// that is gone until the registration expires.
+  func shutdown() {
+    headset?.stop()
+    headset = nil
+    guard let currentCore = core else { return }
+    try? updateRegistration(enabled: false)
+    account?.refreshRegister()
+    secondaryAccount?.refreshRegister()
+    // The timer that drives the engine will not run again, so drive it here
+    // until both lines have sent their un-register, at most two seconds.
+    let deadline = Date().addingTimeInterval(2)
+    while Date() < deadline {
+      currentCore.iterate()
+      let lines = [account, secondaryAccount].compactMap { $0 }
+      if lines.allSatisfy({ $0.state == .Cleared || $0.state == .None }) { break }
+      Thread.sleep(forTimeInterval: 0.02)
+    }
+    dispose()
+  }
+
   deinit {
     notificationObservers.forEach {
       NotificationCenter.default.removeObserver($0)
@@ -580,6 +745,7 @@ private final class NativeLinphoneController: LinphoneController {
       case "register":
         try updateRegistration(enabled: true)
         account?.refreshRegister()
+        secondaryAccount?.refreshRegister()
         result(nil)
       case "syncCurrentCall":
         syncCurrentCall(reason: "dart-sync")
@@ -596,16 +762,26 @@ private final class NativeLinphoneController: LinphoneController {
       case "unregister":
         try updateRegistration(enabled: false)
         account?.refreshRegister()
+        secondaryAccount?.refreshRegister()
         core?.refreshRegisters()
         result(nil)
       case "purgeAccount":
         purgeAccount()
         result(nil)
       case "makeCall":
-        try makeCall(destination: argument(call, "destination"))
+        try makeCall(
+          destination: argument(call, "destination"),
+          secondary: optionalLine(call) == "secondary"
+        )
         result(nil)
       case "dialFeatureCode":
-        result(try dialFeatureCode(code: argument(call, "code")))
+        result(try dialFeatureCode(
+          code: argument(call, "code"),
+          secondary: optionalLine(call) == "secondary"
+        ))
+      case "removeSecondaryAccount":
+        removeSecondaryAccount()
+        result(nil)
       case "acceptCall":
         guard let incomingCall = findCall(id: argument(call, "callId")),
               isIncomingRinging(incomingCall)
@@ -739,12 +915,16 @@ private final class NativeLinphoneController: LinphoneController {
           diagnostic: args["diagnostic"] as? Bool ?? false,
           subscriptionId: args["subscriptionId"] as? String ?? "",
           generation: (args["generation"] as? NSNumber)?.intValue ?? 0,
-          additions: args["additions"] as? [String]
+          additions: args["additions"] as? [String],
+          accountId: args["accountId"] as? String
         )
         result(nil)
       case "stopPresenceSubscriptions":
         let args = call.arguments as? [String: Any] ?? [:]
-        stopPresenceSubscriptions(diagnostic: args["diagnostic"] as? Bool ?? false)
+        stopPresenceSubscriptions(
+          diagnostic: args["diagnostic"] as? Bool ?? false,
+          accountId: args["accountId"] as? String
+        )
         result(nil)
       case "setSipLoggingEnabled":
         result(nil)
@@ -808,9 +988,13 @@ private final class NativeLinphoneController: LinphoneController {
     // Same for the end-of-call, lost-call, hold and unanswered beeps.
     applyStatusTones(on: newCore, level: 70)
 
+    if headset == nil {
+      headset = HeadsetCallControl { [weak self] action in self?.handleHeadset(action) ?? false }
+    }
     let newDelegate = CoreDelegateStub(
       onCallStateChanged: { [weak self] _, call, state, message in
         guard let self else { return }
+        defer { self.updateHeadset() }
         self.waitingPreviewPlayer?.stop()
         self.waitingPreviewPlayer = nil
         let id = self.callId(call)
@@ -886,8 +1070,12 @@ private final class NativeLinphoneController: LinphoneController {
           self.emitCall(call: call, state: call.state)
         }
       },
-      onAccountRegistrationStateChanged: { [weak self] _, _, state, message in
-        self?.emitRegistration(state: state, message: message)
+      onAccountRegistrationStateChanged: { [weak self] _, changedAccount, state, message in
+        self?.emitRegistration(
+          state: state,
+          message: message,
+          secondary: changedAccount.params?.idkey == "secondary"
+        )
       }
     )
 
@@ -1227,11 +1415,24 @@ private final class NativeLinphoneController: LinphoneController {
     let outboundProxy = stringArg(args, "outboundProxy")
     let stunServer = stringArg(args, "stunServer")
     let turnServer = stringArg(args, "turnServer")
+    let isSecondary = stringArg(args, "accountSlot") == "secondary"
 
-    stopPresenceSubscriptions()
-    currentCore.clearAccounts()
-    currentCore.clearAllAuthInfo()
-    try configureNatPolicy(core: currentCore, stunServer: stunServer, turnServer: turnServer)
+    if isSecondary {
+      // Replace only the second line; the primary account stays registered.
+      if let existing = secondaryAccount {
+        currentCore.removeAccount(account: existing)
+      }
+      secondaryAccount = nil
+      secondaryUsername = username
+      secondaryDomain = domain
+    } else {
+      stopPresenceSubscriptions()
+      currentCore.clearAccounts()
+      currentCore.clearAllAuthInfo()
+      // Clearing removes the second line too; the app re-adds it afterwards.
+      secondaryAccount = nil
+      try configureNatPolicy(core: currentCore, stunServer: stunServer, turnServer: turnServer)
+    }
 
     let authInfo = try Factory.Instance.createAuthInfo(
       username: authUsername,
@@ -1270,12 +1471,67 @@ private final class NativeLinphoneController: LinphoneController {
       params.outboundProxyEnabled = false
     }
     params.registerEnabled = true
+    if isSecondary { params.idkey = "secondary" }
 
     let newAccount = try currentCore.createAccount(params: params)
     try currentCore.addAccount(account: newAccount)
-    currentCore.defaultAccount = newAccount
-    account = newAccount
-    registrationEvents.send(["status": "configuring", "message": "SIP account configured"])
+    if isSecondary {
+      // The primary account stays the default account.
+      secondaryAccount = newAccount
+    } else {
+      currentCore.defaultAccount = newAccount
+      account = newAccount
+    }
+    registrationEvents.send([
+      "status": "configuring",
+      "message": "SIP account configured",
+      "accountId": isSecondary ? "secondary" : "primary"
+    ])
+  }
+
+  /// Removes only the second line. Its auth info stays in the core until the
+  /// next primary reconfigure or purge clears all auth info (harmless).
+  private func removeSecondaryAccount() {
+    if let existing = secondaryAccount {
+      core?.removeAccount(account: existing)
+    }
+    secondaryAccount = nil
+    secondaryUsername = ""
+    secondaryDomain = ""
+    callLineIds.removeAll()
+    registrationEvents.send([
+      "status": "unregistered",
+      "message": nil,
+      "accountId": "secondary"
+    ])
+    NSLog("VoIPCloud/Linphone removed the second SIP account")
+  }
+
+  private func optionalLine(_ call: FlutterMethodCall) -> String {
+    ((call.arguments as? [String: Any])?["accountId"] as? String) ?? ""
+  }
+
+  /// The line a call belongs to: calls we placed remember it; an incoming
+  /// call is on the second line when it was addressed to that identity.
+  private func lineId(for call: Call) -> String {
+    let key = ObjectIdentifier(call)
+    if let known = callLineIds[key] { return known }
+    if let pending = pendingCallLine {
+      callLineIds[key] = pending
+      return pending
+    }
+    guard let second = secondaryAccount?.params?.identityAddress else { return "primary" }
+    // The call's own addresses can be missing on the first event, so use
+    // whichever is there and do not remember a guess.
+    let local: Address? = call.dir == .Incoming
+      ? (call.toAddress ?? call.callLog?.toAddress ?? call.callLog?.localAddress)
+      : (call.callLog?.fromAddress ?? call.callLog?.localAddress)
+    guard let local else { return "primary" }
+    let line = (local.username ?? "").lowercased() == (second.username ?? "").lowercased()
+      && (local.domain ?? "").lowercased() == (second.domain ?? "").lowercased()
+      ? "secondary" : "primary"
+    callLineIds[key] = line
+    return line
   }
 
   private func configureNatPolicy(
@@ -1332,8 +1588,10 @@ private final class NativeLinphoneController: LinphoneController {
   private func setNativeDnd(enabled: Bool) {
     DesktopDndStore.isEnabled = enabled
     deviceDndEnabled = enabled
-    if let currentAccount = account ?? core?.defaultAccount,
-       let params = currentAccount.params?.clone() {
+    // Both phone lines register with the flag, so this device is silenced on
+    // each of them.
+    for currentAccount in [account ?? core?.defaultAccount, secondaryAccount].compactMap({ $0 }) {
+      guard let params = currentAccount.params?.clone() else { continue }
       let updated = deviceDndContactParameters(params.contactUriParameters)
       if params.contactUriParameters != updated {
         params.contactUriParameters = updated
@@ -1357,23 +1615,42 @@ private final class NativeLinphoneController: LinphoneController {
     core?.clearAccounts()
     core?.clearAllAuthInfo()
     account = nil
+    secondaryAccount = nil
+    secondaryUsername = ""
+    secondaryDomain = ""
+    callLineIds.removeAll()
     NSLog("VoIPCloud/Linphone purged logged-out SIP account")
   }
 
-  private func makeCall(destination: String) throws {
+  private func makeCall(destination: String, secondary: Bool = false) throws {
     guard let currentCore = core else { return }
-    let address = try normalizeDestination(destination)
+    if secondary && secondaryAccount == nil {
+      throw NSError(
+        domain: "VoIPCloud",
+        code: 1012,
+        userInfo: [NSLocalizedDescriptionKey: "The second line is not set up."]
+      )
+    }
+    let address = try normalizeDestination(destination, secondary: secondary)
     let params = try currentCore.createCallParams(call: nil)
     params.videoEnabled = false
-    let call = currentCore.inviteAddressWithParams(addr: address, params: params)
-      ?? currentCore.inviteAddress(addr: address)
+    if secondary { params.account = secondaryAccount }
+    pendingCallLine = secondary ? "secondary" : "primary"
+    defer { pendingCallLine = nil }
+    // Without call parameters a second-line call would leave from the primary
+    // line, so the plain invite is only a fallback for the primary line.
+    let call = secondary
+      ? currentCore.inviteAddressWithParams(addr: address, params: params)
+      : (currentCore.inviteAddressWithParams(addr: address, params: params)
+        ?? currentCore.inviteAddress(addr: address))
     if let call {
+      callLineIds[ObjectIdentifier(call)] = secondary ? "secondary" : "primary"
       calls[callId(call)] = call
       emitCall(call: call, state: call.state)
     }
   }
 
-  private func dialFeatureCode(code: String) throws -> String {
+  private func dialFeatureCode(code: String, secondary: Bool = false) throws -> String {
     let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else {
       throw NSError(
@@ -1389,9 +1666,12 @@ private final class NativeLinphoneController: LinphoneController {
         userInfo: [NSLocalizedDescriptionKey: "The SIP engine is unavailable."]
       )
     }
-    let address = try normalizeDestination(trimmed)
+    let address = try normalizeDestination(trimmed, secondary: secondary)
     let params = try currentCore.createCallParams(call: nil)
     params.videoEnabled = false
+    if secondary { params.account = secondaryAccount }
+    pendingCallLine = secondary ? "secondary" : "primary"
+    defer { pendingCallLine = nil }
     if featureCodePreviousMicEnabled == nil {
       featureCodePreviousMicEnabled = currentCore.micEnabled
       currentCore.micEnabled = false
@@ -1456,13 +1736,28 @@ private final class NativeLinphoneController: LinphoneController {
     emitMessage(message: message, direction: "outgoing", fallbackStatus: "sent")
   }
 
-  private func startPresenceSubscriptions(extensions: [String], diagnostic: Bool = false, subscriptionId: String = "", generation: Int = 0, additions: [String]? = nil, reconcileSet: Bool = true) throws {
+  private func startPresenceSubscriptions(extensions: [String], diagnostic: Bool = false, subscriptionId: String = "", generation: Int = 0, additions: [String]? = nil, reconcileSet: Bool = true, accountId: String? = nil) throws {
     guard let currentCore = core else {
       throw NSError(
         domain: "SoftphoneLinphone",
         code: 1010,
         userInfo: [NSLocalizedDescriptionKey: "Linphone core is not initialized."]
       )
+    }
+    // Only the Do Not Disturb hint is ever watched for the second line; busy
+    // lamps stay on the first line.
+    let line: Account?
+    if diagnostic && accountId == "secondary" {
+      guard let second = secondaryAccount else {
+        throw NSError(
+          domain: "SoftphoneLinphone",
+          code: 1013,
+          userInfo: [NSLocalizedDescriptionKey: "The second line is not set up."]
+        )
+      }
+      line = second
+    } else {
+      line = nil
     }
     var seen = Set<String>()
     let uniqueExtensions = reconcileSet ? Array(extensions.map {
@@ -1478,7 +1773,7 @@ private final class NativeLinphoneController: LinphoneController {
       .filter { desired.contains($0) && seenAdditions.insert($0).inserted }
 
     if diagnostic {
-      stopPresenceSubscriptions(diagnostic: true)
+      stopPresenceSubscriptions(diagnostic: true, accountId: accountId ?? "primary")
     } else if reconcileSet {
       desiredPresenceTargets = uniqueExtensions
       desiredPresenceSet = desired
@@ -1515,11 +1810,19 @@ private final class NativeLinphoneController: LinphoneController {
         ])
         continue
       }
+      // A subscription is sent from the core's default account, so make the
+      // second line the default just long enough to create it for that line.
+      let previousDefault = currentCore.defaultAccount
+      if let line { currentCore.defaultAccount = line }
+      defer {
+        if line != nil, let previousDefault { currentCore.defaultAccount = previousDefault }
+      }
       let event = try currentCore.createSubscribe(
-        resource: normalizeDestination(extensionNumber),
+        resource: normalizeDestination(extensionNumber, secondary: line != nil),
         event: eventPackage,
         expires: diagnostic && subscriptionId.isEmpty ? 120 : 300
       )
+      if line != nil { secondaryPresenceKeys.insert(ObjectIdentifier(event)) }
       event.addCustomHeader(
         name: "Accept",
         value: accept
@@ -1551,14 +1854,16 @@ private final class NativeLinphoneController: LinphoneController {
     }
   }
 
-  private func stopPresenceSubscriptions(diagnostic: Bool? = nil) {
+  private func stopPresenceSubscriptions(diagnostic: Bool? = nil, accountId: String? = nil) {
     if diagnostic != true {
       desiredPresenceTargets = []
       desiredPresenceSet = []
       desiredPresenceGeneration = -1
     }
     let keys = presenceSubscriptions.filter {
-      diagnostic == nil || $0.value.1.hasPrefix("*76") == diagnostic!
+      (diagnostic == nil || $0.value.1.hasPrefix("*76") == diagnostic!)
+        && (accountId == nil
+          || secondaryPresenceKeys.contains($0.key) == (accountId == "secondary"))
     }.map { $0.key }
     let subscriptions = keys.compactMap { removePresenceSubscription($0)?.0 }
     subscriptions.forEach { $0.terminate() }
@@ -2353,9 +2658,14 @@ private final class NativeLinphoneController: LinphoneController {
     emitCall(call: call, state: call.state)
   }
 
-  private func normalizeDestination(_ destination: String) throws -> Address {
+  private func normalizeDestination(
+    _ destination: String,
+    secondary: Bool = false
+  ) throws -> Address {
     let trimmed = destination.trimmingCharacters(in: .whitespacesAndNewlines)
-    let domain = account?.params?.identityAddress?.domain ?? ""
+    let domain = secondary
+      ? secondaryDomain
+      : (account?.params?.identityAddress?.domain ?? "")
     let uri: String
     if trimmed.hasPrefix("sip:") {
       uri = trimmed
@@ -2367,10 +2677,15 @@ private final class NativeLinphoneController: LinphoneController {
     return try Factory.Instance.createAddress(addr: uri)
   }
 
-  private func emitRegistration(state: RegistrationState, message: String) {
+  private func emitRegistration(
+    state: RegistrationState,
+    message: String,
+    secondary: Bool = false
+  ) {
     registrationEvents.send([
       "status": registrationState(state),
-      "message": message.isEmpty ? nil : message
+      "message": message.isEmpty ? nil : message,
+      "accountId": secondary ? "secondary" : "primary"
     ])
   }
 
@@ -2393,9 +2708,11 @@ private final class NativeLinphoneController: LinphoneController {
         if !values.contains(value) { values.append(value) }
       }
       .joined(separator: " | ")
+    let lineOfCall = lineId(for: call)
     if isTerminalCallState(state) {
       calls.removeValue(forKey: id)
       dndDeclinedCalls.remove(ObjectIdentifier(call))
+      if state == .Released { callLineIds.removeValue(forKey: ObjectIdentifier(call)) }
     } else {
       calls[id] = call
     }
@@ -2420,7 +2737,8 @@ private final class NativeLinphoneController: LinphoneController {
       "currentEndpointId": currentEndpointId,
       "availableEndpoints": endpoints,
       "featureCode": isFeatureCode,
-      "stateMessage": terminationMessage
+      "stateMessage": terminationMessage,
+      "accountId": lineOfCall
     ])
     if isTerminalCallState(state) {
       locallyDeclinedCallIds.remove(id)
@@ -2550,6 +2868,8 @@ private final class NativeLinphoneController: LinphoneController {
     core?.stop()
     core = nil
     account = nil
+    secondaryAccount = nil
+    callLineIds.removeAll()
     delegate = nil
     calls.removeAll()
     let identifiers = desktopNotificationCallIds.map { "voipcloud.call.\($0)" }
@@ -2573,6 +2893,35 @@ private final class NativeLinphoneController: LinphoneController {
     default:
       return false
     }
+  }
+
+  /// Calls the headset cares about (the hidden feature-code calls are not calls).
+  private func liveCalls() -> [Call] {
+    calls.values.filter {
+      !isTerminalCallState($0.state) && !featureCodeCalls.contains(ObjectIdentifier($0))
+    }
+  }
+
+  /// Keeps the headset's off-hook light in step with the phone.
+  private func updateHeadset() {
+    let busy = liveCalls().contains { !isIncomingRinging($0) }
+    headset?.setOffHook(busy)
+  }
+
+  /// A headset button was pressed. Returns true when it answered or ended a call.
+  private func handleHeadset(_ action: HeadsetCallControl.Action) -> Bool {
+    let live = liveCalls()
+    let incoming = live.first(where: { isIncomingRinging($0) })
+    let current = live.first(where: { !isIncomingRinging($0) })
+    switch action {
+    case .toggle:
+      if let incoming { return (try? incoming.accept()) != nil }
+      if let current { return (try? current.terminate()) != nil }
+    case .hangUp:
+      if let current { return (try? current.terminate()) != nil }
+      if let incoming { return (try? incoming.decline(reason: .Busy)) != nil }
+    }
+    return false
   }
 
   private func isIncomingRinging(_ call: Call) -> Bool {

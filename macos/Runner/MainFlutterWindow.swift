@@ -5,6 +5,18 @@ class MainFlutterWindow: NSWindow {
   private var linphoneBridge: LinphoneFlutterBridge?
   private var filesChannel: FlutterMethodChannel?
 
+  /// The red close button only hides the window. The app keeps running for
+  /// calls, and the same window object must stay alive so the Dock icon can
+  /// bring it back (Quit VoipCloud still quits).
+  override func close() {
+    orderOut(nil)
+  }
+
+  /// Releases the phone line before the app exits.
+  func shutdownPhone() {
+    linphoneBridge?.shutdown()
+  }
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     var windowFrame = self.frame
@@ -27,6 +39,21 @@ class MainFlutterWindow: NSWindow {
     linphoneBridge = LinphoneFlutterBridge(
       binaryMessenger: flutterViewController.engine.binaryMessenger
     )
+
+    // The update helper waits for this app to quit, so quit properly (the SIP
+    // registration is released) rather than killing the process.
+    let update = FlutterMethodChannel(
+      name: "voipcloud/mac_update",
+      binaryMessenger: flutterViewController.engine.binaryMessenger
+    )
+    update.setMethodCallHandler { call, result in
+      guard call.method == "quit" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      result(nil)
+      DispatchQueue.main.async { NSApp.terminate(nil) }
+    }
 
     // Copy an image so it can be pasted into another app.
     let files = FlutterMethodChannel(

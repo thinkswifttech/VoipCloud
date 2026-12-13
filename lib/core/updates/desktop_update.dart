@@ -8,17 +8,26 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../config/config_providers.dart';
 
+/// True only in the Mac build that is downloaded from the website (the DMG).
+/// App Store builds get their updates from the App Store and must never update
+/// themselves.
+const bool kDirectDistribution = bool.fromEnvironment('DIRECT_DISTRIBUTION');
+
 enum DesktopUpdatePlatform {
-  windowsX64('windows-x64');
+  // The per-user installer has its own update-list entry (the earlier all-users
+  // package kept 'windows-x64').
+  windowsX64('windows-x64-user'),
+  macosArm64('macos-arm64');
 
   const DesktopUpdatePlatform(this.manifestKey);
 
   final String manifestKey;
 
   static DesktopUpdatePlatform? get current {
-    // Only the Windows installer is distributed through this update channel;
-    // macOS updates come from the App Store.
     if (Platform.isWindows) return DesktopUpdatePlatform.windowsX64;
+    if (Platform.isMacOS && kDirectDistribution) {
+      return DesktopUpdatePlatform.macosArm64;
+    }
     return null;
   }
 }
@@ -134,6 +143,11 @@ class DesktopUpdateService {
     final releases = json['releases'];
     final releaseJson = releases is Map ? releases[platform.manifestKey] : null;
     if (releaseJson is! Map) {
+      // The Mac release is published separately; until it is, there is simply
+      // nothing to offer.
+      if (platform == DesktopUpdatePlatform.macosArm64) {
+        return const DesktopUpdateResult.upToDate();
+      }
       throw const FormatException('Desktop release is missing.');
     }
     final release = DesktopRelease.fromJson(
@@ -201,6 +215,15 @@ class DesktopUpdateController extends AsyncNotifier<DesktopUpdateResult> {
       () => ref.read(desktopUpdateServiceProvider).check(),
     );
     _lastCheckedAt = DateTime.now();
+  }
+
+  /// Fetches the newest release right now (used just before installing, so an
+  /// update published after the last check is never skipped). Throws on failure.
+  Future<DesktopUpdateResult> latest() async {
+    final result = await ref.read(desktopUpdateServiceProvider).check();
+    _lastCheckedAt = DateTime.now();
+    state = AsyncData(result);
+    return result;
   }
 
   /// Quietly checks again when the last check is old, for example when the app
